@@ -1,10 +1,12 @@
-"""Команда приветствия."""
+"""Команда /hello."""
 
-from telegram import Update
-from telegram.ext import ContextTypes
+from aiogram import Router
+from aiogram.filters import Command
+from aiogram.types import Message
+
+router = Router(name="hello")
 
 
-async def hello_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Ответ на /hello."""
-    if update.message:
-        await update.message.reply_text("HI!")
+@router.message(Command("hello"))
+async def cmd_hello(message: Message) -> None:
+    await message.answer("HI!")
