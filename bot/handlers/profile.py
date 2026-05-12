@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from typing import Any, Mapping
 
 import asyncpg
 from aiogram import F, Router
@@ -17,10 +18,24 @@ router = Router(name="profile")
 log = logging.getLogger(__name__)
 
 _TEXT_ONLY_HINT = "Ответьте текстом (без команд, начинающихся с /)."
+_PHOTO_HINT = (
+    "На этом шаге нужно <b>фото</b> питомца обычным изображением в чат "
+    "(не текстом и не стикером)."
+)
 _COMMAND_DURING_FSM = (
-    "Сейчас заполняется анкета. Ответьте на вопрос обычным текстом "
+    "Сейчас заполняется анкета. Ответьте на вопрос (или пришлите фото, если бот просит) "
     "или отправьте /cancel, чтобы выйти."
 )
+
+
+async def _send_profile_display(message: Message, row: Mapping[str, Any]) -> None:
+    """Текстовая карточка; при наличии file_id — фото с подписью-карточкой."""
+    card = profile_service.format_profile_card(row)
+    fid = row.get("photo_file_id")
+    if isinstance(fid, str) and fid.strip():
+        await message.answer_photo(fid, caption=card, parse_mode="HTML")
+    else:
+        await message.answer(card, parse_mode="HTML")
 
 
 @router.message(Command("new"))
@@ -35,8 +50,7 @@ async def cmd_new(
     existing = await profile_service.get_profile(db_pool, message.from_user.id)
     if existing is not None:
         await state.clear()
-        card = profile_service.format_profile_card(existing)
-        await message.answer(card, parse_mode="HTML")
+        await _send_profile_display(message, existing)
         await message.answer(
             "У вас уже есть анкета. Редактирование добавим позже — "
             "пока можно только просмотреть сохранённые данные."
@@ -87,6 +101,19 @@ async def step_breed(message: Message, state: FSMContext) -> None:
         await message.answer(str(e))
         return
     await state.update_data(breed=value)
+    await state.set_state(ProfileForm.photo)
+    await message.answer(profile_service.PROMPT_PHOTO, parse_mode="HTML")
+
+
+@router.message(ProfileForm.photo, F.photo)
+async def step_photo(message: Message, state: FSMContext) -> None:
+    assert message.photo is not None
+    try:
+        fid = profile_service.photo_file_id_from_message_photo(list(message.photo))
+    except ValueError as e:
+        await message.answer(str(e))
+        return
+    await state.update_data(photo_file_id=fid)
     await state.set_state(ProfileForm.gender)
     await message.answer(profile_service.PROMPT_GENDER, parse_mode="HTML")
 
@@ -95,7 +122,7 @@ async def step_breed(message: Message, state: FSMContext) -> None:
 async def step_gender(message: Message, state: FSMContext) -> None:
     assert message.text is not None
     try:
-        value = profile_service.validate_nonempty(message.text, "Пол")
+        value = profile_service.validate_gender(message.text)
     except ValueError as e:
         await message.answer(str(e))
         return
@@ -108,7 +135,7 @@ async def step_gender(message: Message, state: FSMContext) -> None:
 async def step_age(message: Message, state: FSMContext) -> None:
     assert message.text is not None
     try:
-        value = profile_service.validate_age(message.text)
+        value = profile_service.validate_nonempty(message.text, "Возраст")
     except ValueError as e:
         await message.answer(str(e))
         return
@@ -135,6 +162,7 @@ async def step_comments(
     data = await state.get_data()
     pet_name = data.get("pet_name")
     breed = data.get("breed")
+    photo_file_id = data.get("photo_file_id")
     gender = data.get("gender")
     age = data.get("age")
     if not isinstance(pet_name, str) or not isinstance(breed, str) or not isinstance(gender, str):
@@ -142,8 +170,13 @@ async def step_comments(
         await state.clear()
         await message.answer("Что-то пошло не так. Начните заново: /new")
         return
-    if not isinstance(age, int):
+    if not isinstance(age, str):
         log.error("FSM age missing for user %s", message.from_user.id)
+        await state.clear()
+        await message.answer("Что-то пошло не так. Начните заново: /new")
+        return
+    if not isinstance(photo_file_id, str) or not photo_file_id.strip():
+        log.error("FSM photo missing for user %s", message.from_user.id)
         await state.clear()
         await message.answer("Что-то пошло не так. Начните заново: /new")
         return
@@ -153,23 +186,29 @@ async def step_comments(
         telegram_id=message.from_user.id,
         pet_name=pet_name,
         breed=breed,
+        photo_file_id=photo_file_id,
         gender=gender,
         age=age,
         comments=comments,
     )
     await state.clear()
 
-    row = {
+    row: dict[str, Any] = {
         "pet_name": pet_name,
         "breed": breed,
+        "photo_file_id": photo_file_id,
         "gender": gender,
         "age": age,
         "comments": comments,
     }
-    card = profile_service.format_profile_card(row)
-    await message.answer("Анкета сохранена.\n\n" + card, parse_mode="HTML")
+    await message.answer("Анкета сохранена.")
+    await _send_profile_display(message, row)
 
 
 @router.message(StateFilter(ProfileForm))
-async def step_non_text(message: Message) -> None:
+async def step_non_text(message: Message, state: FSMContext) -> None:
+    cur = await state.get_state()
+    if cur == ProfileForm.photo.state:
+        await message.answer(_PHOTO_HINT, parse_mode="HTML")
+        return
     await message.answer(_TEXT_ONLY_HINT)

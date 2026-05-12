@@ -3,25 +3,28 @@
 from __future__ import annotations
 
 import html
-import re
+from collections.abc import Sequence
 from typing import Any, Mapping
 
 import asyncpg
+from aiogram.types import PhotoSize
 
 from bot.db import users as users_repo
 
-PROMPT_PET_NAME = "Укажите <b>кличку питомца</b> одним сообщением."
+PROMPT_PET_NAME = "Укажите <b>кличку питомца</b>."
 PROMPT_BREED = "Укажите <b>породу</b>."
-PROMPT_GENDER = "Укажите <b>пол</b> питомца (например: кобель / сука)."
-PROMPT_AGE = "Укажите <b>возраст</b> целым числом лет (например: 2)."
+PROMPT_PHOTO = (
+    "Пришлите <b>фото питомца</b>."
+)
+PROMPT_GENDER = "Укажите <b>пол</b> (м/ж)."
+PROMPT_AGE = (
+    "Укажите <b>возраст</b> (например: 1 год 3 месяца)."
+)
 PROMPT_COMMENTS = (
-    "Напишите <b>комментарии или пожелания</b> к прогулкам/встречам. "
-    "Если ничего нет — напишите, например: «нет»."
+    "Напишите <b>комментарии или пожелания</b> к прогулкам/встречам, если они есть."
 )
 
 _MAX_LEN = 500
-_AGE_MIN = 0
-_AGE_MAX = 35
 
 
 def validate_nonempty(raw: str | None, field_label: str) -> str:
@@ -35,21 +38,32 @@ def validate_nonempty(raw: str | None, field_label: str) -> str:
     return s
 
 
-def validate_age(raw: str | None) -> int:
-    s = validate_nonempty(raw, "Возраст")
-    if not re.fullmatch(r"-?\d+", s):
-        raise ValueError("Возраст укажите целым числом (например: 2).")
-    age = int(s)
-    if age < _AGE_MIN or age > _AGE_MAX:
-        raise ValueError(f"Возраст должен быть от {_AGE_MIN} до {_AGE_MAX} лет.")
-    return age
+def validate_gender(raw: str | None) -> str:
+    """Нормализованное значение: «м» или «ж»."""
+    s = validate_nonempty(raw, "Пол").strip().lower()
+    if s not in ("м", "ж"):
+        raise ValueError("Пол укажите одной буквой: «м» или «ж».")
+    return s
+
+
+def photo_file_id_from_message_photo(
+    message_photo: Sequence[PhotoSize] | None,
+) -> str:
+    """Берём file_id самого крупного размера (последний в списке Telegram)."""
+    if not message_photo:
+        raise ValueError("Нужно отправить фото.")
+    last = message_photo[-1]
+    fid = getattr(last, "file_id", None)
+    if not fid or not str(fid).strip():
+        raise ValueError("Не удалось получить файл фото. Отправьте другое фото.")
+    return str(fid)
 
 
 def format_profile_card(row: Mapping[str, Any]) -> str:
     pet_name = html.escape(str(row["pet_name"]))
     breed = html.escape(str(row["breed"]))
     gender = html.escape(str(row["gender"]))
-    age = int(row["age"])
+    age = html.escape(str(row["age"]))
     comments = html.escape(str(row["comments"]))
     return (
         "🐶 <b>Анкета питомца</b>\n\n"
@@ -77,8 +91,9 @@ async def save_profile(
     telegram_id: int,
     pet_name: str,
     breed: str,
+    photo_file_id: str,
     gender: str,
-    age: int,
+    age: str,
     comments: str,
 ) -> None:
     async with pool.acquire() as conn:
@@ -87,6 +102,7 @@ async def save_profile(
             telegram_id=telegram_id,
             pet_name=pet_name,
             breed=breed,
+            photo_file_id=photo_file_id,
             gender=gender,
             age=age,
             comments=comments,
